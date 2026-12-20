@@ -3,7 +3,7 @@
 
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
+use winnow::combinator::{alt, delimited, empty, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::token::{literal, take_until};
 use xgrammar_structural_tag::Model;
@@ -117,6 +117,8 @@ enum QwenCoderEvent {
         name: String,
         raw_params: Vec<(String, String)>,
     },
+    /// A tool-call block without a function, which is no call.
+    EmptyToolCall,
 }
 
 /// Tool parser for Qwen Coder XML-style tool calls.
@@ -213,6 +215,7 @@ impl Qwen3CoderToolParser {
                 });
                 self.emitted_tool_count += 1;
             }
+            QwenCoderEvent::EmptyToolCall => self.mode = QwenCoderMode::Text,
         }
         Ok(())
     }
@@ -387,7 +390,10 @@ fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResul
     let mut input = body;
     delimited(
         ws0,
-        |input: &mut &str| function_event(input, trim_parameter_newlines),
+        alt((
+            |input: &mut &str| function_event(input, trim_parameter_newlines),
+            empty.value(QwenCoderEvent::EmptyToolCall),
+        )),
         (ws0, eof),
     )
     .parse_next(&mut input)
@@ -1039,6 +1045,62 @@ mod tests {
             .unwrap_err();
 
         expect![[r#"tool parser parsing failed: near "\n<function=get_weather>\n<parameter=location>SF</function>\n</tool_call>": "#]].assert_eq(&error.to_report_string());
+    }
+
+    /// Parse `text` complete and streamed in small chunks, and check that each
+    /// mode yields no content and calls with the `expected` arguments.
+    fn assert_empty_tool_call_is_skipped(text: &str, expected: &[Value]) {
+        let outputs = [
+            parser().parse_complete(text).unwrap(),
+            collect_stream(&mut parser(), &split_by_chars(text, 3)),
+        ];
+        for output in outputs {
+            assert_eq!(output.normal_text(), "");
+            let calls = output
+                .calls()
+                .iter()
+                .map(|call| {
+                    assert_eq!(call.name.as_deref(), Some("get_weather"));
+                    (
+                        call.tool_index,
+                        serde_json::from_str(&call.arguments).unwrap(),
+                    )
+                })
+                .collect::<Vec<(usize, Value)>>();
+            assert_eq!(
+                calls,
+                expected.iter().cloned().enumerate().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    const EMPTY_TOOL_CALL: &str = "<tool_call>\n</tool_call>";
+
+    #[test]
+    fn qwen_coder_empty_tool_call_alone_is_no_call() {
+        assert_empty_tool_call_is_skipped(EMPTY_TOOL_CALL, &[]);
+    }
+
+    #[test]
+    fn qwen_coder_empty_tool_call_between_calls_is_skipped() {
+        let text = format!(
+            "{}\n{EMPTY_TOOL_CALL}\n{}",
+            build_tool_call("get_weather", &[("location", "SF")]),
+            build_tool_call("get_weather", &[("location", "NYC")])
+        );
+        assert_empty_tool_call_is_skipped(
+            &text,
+            &[json!({ "location": "SF" }), json!({ "location": "NYC" })],
+        );
+    }
+
+    #[test]
+    fn qwen_coder_empty_tool_call_after_call_is_skipped() {
+        let text = format!(
+            "{}\n{EMPTY_TOOL_CALL}",
+            build_tool_call("get_weather", &[("location", "SF")])
+        );
+        assert_empty_tool_call_is_skipped(&text, &[json!({ "location": "SF" })]);
     }
 
     #[test]
