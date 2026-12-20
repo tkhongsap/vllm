@@ -40,7 +40,8 @@ TEXT = (
 CONTINUATION = " Sure 🙂 the thing , 我 isn't ."
 EOS = "</s>"
 CORPUS = [TEXT, CONTINUATION, "the is ok Sure the thing Hello world"] * 20
-SPECIAL_RUNS = (0, 1, 2, 7, 40)
+# 300 exceeds the seed window of the detokenizer.
+SPECIAL_RUNS = (0, 1, 2, 7, 40, 300)
 
 
 def _train(tok: Tokenizer, trainer) -> Tokenizer:
@@ -259,18 +260,18 @@ def test_random_token_ids_stream_same_text_as_full_prompt(monkeypatch, hf_tokeni
 
 @pytest.mark.parametrize("skip_special_tokens", [True, False])
 def test_seed_length_is_independent_of_prompt_length(hf_tokenizer, skip_special_tokens):
-    """The first output token must not decode the whole prompt."""
+    """The first output token must not decode the whole prompt, also when the
+    prompt ends in a run of special tokens longer than the seed window
+    (https://github.com/vllm-project/vllm/issues/72876)."""
     backend = hf_tokenizer.backend_tokenizer
     ids = hf_tokenizer.encode("the is ok. 我很 ", add_special_tokens=False)
     prompt = ids * (100_000 // len(ids))
-    for specials in (0, 40):
-        seed = get_decode_stream_seed(
-            backend,
-            prompt + [hf_tokenizer.all_special_ids[0]] * specials,
-            skip_special_tokens,
-        )
-        assert seed is not None
-        assert len(seed) <= specials + 2 * INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+    for specials in (0, 40, 1000):
+        run = [hf_tokenizer.all_special_ids[0]] * specials
+        for ending in (run, run + ids[:1]):
+            seed = get_decode_stream_seed(backend, prompt + ending, skip_special_tokens)
+            assert seed is not None
+            assert len(seed) <= 2 * INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
 
 
 def test_empty_and_missing_prompt(hf_tokenizer):
